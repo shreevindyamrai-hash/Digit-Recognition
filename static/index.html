@@ -1,0 +1,134 @@
+from flask import Flask, request, jsonify, send_from_directory
+from flask_cors import CORS
+from PIL import Image
+import numpy as np
+import tensorflow as tf
+import cv2  # For multi-digit segmentation
+import os
+
+# ----------------------------------
+# Initialize Flask App
+# ----------------------------------
+app = Flask(__name__, static_folder="static")
+CORS(app)
+
+# ----------------------------------
+# Load Trained Model
+# ----------------------------------
+model = tf.keras.models.load_model("digit_model.h5")
+print("Model loaded successfully!")
+
+# ----------------------------------
+# Image Preprocessing Function
+# ----------------------------------
+def preprocess_image(image):
+    """
+    Converts a PIL image to 28x28 grayscale suitable for MNIST CNN
+    """
+    img = image.convert("L")  # Grayscale
+    img = img.resize((28, 28))  # Resize to MNIST format
+    img = np.array(img)
+    img = img / 255.0  # Normalize
+
+    if np.mean(img) > 0.5:  # Auto invert if background is white
+        img = 1 - img
+
+    img = img.reshape(1, 28, 28, 1)
+    return img
+
+# ----------------------------------
+# Segment multiple digits from image
+# ----------------------------------
+def segment_digits(image):
+    """
+    Takes a PIL image and returns a list of cropped digit images (PIL)
+    """
+    img = np.array(image.convert("L"))
+
+    # Invert if background is light
+    if np.mean(img) > 127:
+        img = 255 - img
+
+    # Threshold to binary image
+    _, thresh = cv2.threshold(img, 127, 255, cv2.THRESH_BINARY)
+
+    # Find contours
+    contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    digit_images = []
+    bounding_boxes = []
+
+    for cnt in contours:
+        x, y, w, h = cv2.boundingRect(cnt)
+        if w > 5 and h > 10:  # Filter very small boxes
+            bounding_boxes.append((x, y, w, h))
+
+    # Sort boxes from left to right
+    bounding_boxes = sorted(bounding_boxes, key=lambda b: b[0])
+
+    for box in bounding_boxes:
+        x, y, w, h = box
+        digit = img[y:y+h, x:x+w]
+        digit_pil = Image.fromarray(digit).resize((28,28))
+        digit_images.append(digit_pil)
+
+    return digit_images
+
+# ----------------------------------
+# Home Route
+# ----------------------------------
+@app.route("/")
+def home():
+    return send_from_directory("static", "index.html")
+
+# ----------------------------------
+# Prediction Route
+# ----------------------------------
+@app.route("/predict", methods=["POST"])
+def predict():
+    try:
+        if "file" not in request.files:
+            return jsonify({"error": "No file uploaded"}), 400
+
+        file = request.files["file"]
+        image = Image.open(file.stream)
+
+        # Segment digits
+        digit_images = segment_digits(image)
+
+        if not digit_images:
+            return jsonify({"error": "No digits detected in the image."})
+
+        predictions = []
+
+        for digit_img in digit_images:
+            processed = preprocess_image(digit_img)
+            pred = model.predict(processed)
+            digit = int(np.argmax(pred))
+            confidence = float(np.max(pred) * 100)
+
+            # Confidence threshold for invalid detection
+            CONFIDENCE_THRESHOLD = 50
+            if confidence < CONFIDENCE_THRESHOLD:
+                predictions.append({
+                    "digit": None,
+                    "confidence": round(confidence,2),
+                    "error": "Invalid digit detected."
+                })
+            else:
+                predictions.append({
+                    "digit": digit,
+                    "confidence": round(confidence,2)
+                })
+
+        return jsonify({"predictions": predictions})
+
+    except Exception as e:
+        print("ERROR:", e)
+        return jsonify({"error": str(e)}), 500
+
+# ----------------------------------
+# Run App
+# ----------------------------------
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5000, debug=True)
